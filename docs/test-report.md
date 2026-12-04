@@ -101,3 +101,96 @@ timeline.list → timeline.split_clip → assistant "已完成…"
 - 未做长时间播放的音频听感检查；已确认视频时钟、播放/暂停状态。
 - 未做 4K/长素材性能、硬件编码、代理媒体测试。
 - 未生成安装包。
+
+---
+
+# 第二轮测试记录（AI 粗剪）
+
+日期：2026-12-04  
+追加环境：Python 3.12.10、faster-whisper 1.2.1、PySceneDetect 0.7.3、Ollama 0.33.2（本地 `qwen2.5:3b`）
+
+## R2-1 单元测试
+
+命令：`npm test`
+
+结果：**8/8 通过**（新增 3 项分析层测试）
+
+新增覆盖：
+
+- 转写词 → 语义句单元，单元之间不重叠
+- 语义句 → 非重叠“节拍”，单段 ≤ 12.2s
+- 纯规则方案：按时间排序、不重复素材、`timelineStart` 连续、总时长不超过目标的 1.35 倍
+
+`npx tsc --noEmit` 通过；`npm run build` 通过（JS 193.18 KB / CSS 19.59 KB）。
+
+## R2-2 管线独立运行（不经 UI）
+
+命令：
+
+```powershell
+node tests/analysis.mjs "$env:USERPROFILE\Videos\93分钟连麦直播切片 - 完整故事版 3分39 1080p.mp4" 50
+```
+
+冷启动结果（`test-output/roughcut-plan.json`）：
+
+| 阶段 | 实测 |
+| --- | --- |
+| 素材 | 219.07s，1920×1080，30fps，有音轨 |
+| 语音转写 | faster-whisper `small`，**83 段 / 923 词**，语言 `zh` |
+| 镜头切点 | PySceneDetect 0.7.3，**3 个**（双人口播画面，切点少符合预期） |
+| 停顿 | FFmpeg silencedetect，**48 段** |
+| 候选节拍 | **18 个**（语义分句 + 非重叠） |
+| 评分 | 本地 `qwen2.5:3b`，返回 8 个 picks；规则层补足叙事覆盖 |
+| 方案 | 4 段 / 50.53s，覆盖 0–61s 与 161–175s |
+| 耗时 | 冷启动 **67.1s**；命中缓存后 **3.0s** |
+
+## R2-3 桌面端端到端（真实视频 → 时间线 → 导出）
+
+命令：
+
+```powershell
+npm run build
+electron . --remote-debugging-port=9222
+node tests/round2-e2e.mjs "<同上视频>" 45
+```
+
+结果：`ROUND2 E2E PASS`（`test-output/round2-e2e.json`）
+
+| 项 | 实际值 |
+| --- | --- |
+| 导入 | `med_44b36a406747`，219.067s |
+| AI 分析 + 方案 + 落时间线 | 52s（含冷启动 ASR） |
+| 时间线 | **6 个片段 / 52.44s** |
+| 片段源区间 | 0–6.64、13.92–20.66、20.46–28.28、28.80–40.26、86.59–98.55、155.58–163.40 |
+| 工程 | `test-output/round2-roughcut.aivep` |
+| 导出 | `test-output/round2-export-v2.mp4`，52.44s，15.7 MB，H.264 1920×1080 30fps + AAC 48kHz 双声道 |
+| 渲染错误 | 0 |
+| 总耗时 | 58.1s |
+
+截图：
+
+- `docs/assets/round2-roughcut.png`（粗剪面板 + 真实时间线）
+- `docs/assets/round2-export-frame.jpg`（成片 15s 帧）
+- `docs/assets/round2-export-frame-late.jpg`（成片 47s 帧）
+
+## R2-4 导出黑帧缺陷与修复
+
+首轮粗剪导出（`test-output/round2-export.mp4`）在 12s 处取帧为纯黑。定位：v0.1 的 overlay 没有做片段 PTS 位移，只有“片段都从 0 开始”时才正确。
+
+修复后按时间点抽帧测亮度（`signalstats YAVG`，纯黑≈16）：
+
+| 时间 | 0.5s | 3s | 8s | 15s | 25s | 35s | 47s | 51s |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| YAVG | 109.2 | 106.6 | 113.3 | 108.1 | 107.4 | 109.0 | 73.9 | 77.2 |
+
+音频响度：`mean_volume -34.8 dB`，`max_volume -16.0 dB`（非静音）。
+
+对照源片 160s 帧，成片 47s 的黑区与源片一致，不是渲染丢失。
+
+## R2-5 未完成 / 已知限制
+
+- ASR 使用 `small` 模型（CPU）；同音字/人名仍有错误（例如“人设”被识别为“搜的人设”）。`large-v3` 已缓存但 CPU 推理明显更慢，未作为默认。
+- 评分模型是 3B 本地模型，排序能力有限；已用规则评分、非重叠节拍、叙事覆盖三层兜底，但不等同于人工剪辑。
+- 画面理解、说话人分离、字幕烧录、花字/贴纸/音效包装未做。
+- 未做 GPU 推理、代理媒体、长视频（>1h）性能测试。
+- 未测试并发分析任务；同一时刻只允许一个分析任务。

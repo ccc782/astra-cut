@@ -1,6 +1,6 @@
 # AstraCut
 
-AI 原生桌面视频剪辑工作站（第一轮可运行版本）。目标不是静态原型：素材导入、真实多轨时间线、播放预览、工程保存、FFmpeg 渲染导出与 Agent 工具调用都已在本机跑通。
+AI 原生桌面视频剪辑工作站。v0.1 打通了“真实素材 → 多轨时间线 → 工程保存 → FFmpeg 导出 → Agent 工具调用”；v0.2 接入**真实 AI 粗剪**：语音转写 → 镜头/停顿分析 → 片段价值判断 → 生成方案 → Agent 操作真实时间线。
 
 ![AstraCut 主界面](docs/assets/main-ui.png)
 
@@ -19,6 +19,23 @@ AI 原生桌面视频剪辑工作站（第一轮可运行版本）。目标不�
 | 导出真实 MP4 | ✅ FFmpeg 实际渲染 + ffprobe 验证 | `electron/core/ffmpeg.js` |
 | Agent 操作真实工程 | ✅ HTTP 工具口 + 渲染进程工具层 | `electron/core/agentServer.js`、`src/tools.ts` |
 | 可配置云端模型 / MAGPIE 预留 | ✅ OpenAI 兼容接口，mock 实测工具循环 | `electron/core/llm.js`、`src/components/AgentPanel.tsx` |
+
+## 本轮新增（v0.2 · AI 粗剪）
+
+| 能力 | 状态 | 实现位置 |
+| --- | --- | --- |
+| 语音转写（词级时间戳，中文） | ✅ faster-whisper，真实 3m39s 素材 83 段 / 923 词 | `python/transcribe.py` |
+| 镜头切点 | ✅ PySceneDetect 0.7.3（BSD-3） | `python/analyze_scenes.py` |
+| 语音停顿 | ✅ FFmpeg `silencedetect` | `electron/core/analysis/scenes.js` |
+| 候选片段 | ✅ 语义分句 + 非重叠节拍（18 个 / 3m39s） | `electron/core/analysis/roughcut.js` |
+| 内容价值判断 | ✅ 规则评分 + LLM 排序（Ollama `qwen2.5:3b`，可换云端） | 同上 |
+| 结构化剪辑方案 | ✅ `RoughCutPlan`：源区间、理由、评分、总时长 | `electron/core/analysis/pipeline.js` |
+| 方案落到真实时间线 | ✅ Agent 工具 `roughcut.apply`，一次落 6 段 / 52.44s | `src/tools.ts`、`src/store.ts` |
+| 多段顺序导出 | ✅ 修复 v0.1 黑帧问题（PTS 位移） | `electron/core/ffmpeg.js` |
+
+![AI 粗剪面板](docs/assets/round2-roughcut.png)
+
+研究与选型证据见 [docs/research-round2.md](docs/research-round2.md)；本轮实测数据见 [docs/test-report.md](docs/test-report.md)。
 
 ## 快速启动
 
@@ -42,9 +59,18 @@ npm start
 测试：
 
 ```powershell
-npm test                 # 工程模型 + Agent HTTP 单测（5 项）
+npm test                 # 工程模型 + Agent HTTP + 粗剪算法单测（8 项）
 node tests/e2e.mjs       # 生成素材 → 编辑 → 保存 → FFmpeg 导出 → ffprobe 验证
+node tests/analysis.mjs "<video>" 50   # 独立跑 ASR + 镜头 + 方案（无需 UI）
+node tests/round2-e2e.mjs "<video>" 45 # 真实导入 → AI 粗剪 → 落时间线 → 保存 → 导出
 npm run typecheck
+```
+
+分析依赖（Python 侧）：
+
+```powershell
+python -m pip install faster-whisper scenedetect
+# 评分模型默认走本机 Ollama：ollama pull qwen2.5:3b
 ```
 
 ## 操作
@@ -103,7 +129,11 @@ curl -s http://127.0.0.1:39217/tool \
   -d '{"name":"timeline.list","args":{}}'
 ```
 
-工具：`project.get/create/open/save/export`、`media.import`、`timeline.add_clip/add_track/move_clip/trim_clip/split_clip/delete_clip/list`、`playhead.set`。
+工具：`project.get/create/open/save/export`、`media.import`、`timeline.add_clip/add_track/move_clip/trim_clip/split_clip/delete_clip/list`、`playhead.set`，以及第二轮新增的 `media.analyze`、`roughcut.plan`、`roughcut.apply`。
+
+`roughcut.apply` 是真正的编辑动作：先跑转写/镜头/评分，生成方案，然后清空目标视频轨并按方案顺序添加、裁切片段，返回新的 `timeline.list`。分析类工具的超时单独放宽到 30 分钟。
+
+设置里的「AI 分析与粗剪」可以改转写模型、评分接口与模型；选「关闭」则只用规则评分，不依赖任何模型。
 
 模型侧使用 OpenAI 兼容 `/chat/completions`；设置里可填写 Base URL / Key / Model。MAGPIE 作为预留网关：勾选后优先使用其配置，也支持 `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` / `MAGPIE_MODEL` 环境变量。
 
@@ -112,7 +142,9 @@ curl -s http://127.0.0.1:39217/tool \
 ## 已知限制 / 未完成
 
 - 没有撤销/重做、多选、波纹编辑、转场与关键帧。
-- 字幕、花字、贴纸、音效、动画包装尚未进入本轮（下一轮接 Whisper / 字幕轨 / 效果层）。
+- 字幕烧录、花字、贴纸、音效、动画包装尚未进入本轮（ASR 已就绪，字幕轨是下一轮）。
+- 画面语义理解、说话人分离未接入；当前价值判断依赖台词 + 规则，不理解画面内容。
+- 评分为本地 3B 模型，质量低于云端大模型；ASR `small` 仍有人名/同音字错误。
 - 预览是多路 `<video>/<audio>` 由主时钟驱动；复杂多轨或大量片段时性能有限，未做代理媒体与 GPU 合成。
 - 导出是全量重编码；长素材耗时高，未做硬件编码与分段渲染。
 - 未配置 electron-builder 安装包；当前通过 `npm start` 运行。

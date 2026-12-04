@@ -147,16 +147,16 @@ export function buildExportArgs(project, outPath, settings = {}) {
     for (const { clip, input } of clips) {
       const dur = Math.max(0.05, clipDuration(clip));
       const label = `[vc${overlayCount}]`;
+      const start = fmt(clip.start);
+      const end = fmt(clip.start + dur);
       filters.push(
-        `[${input}:v]trim=start=0:duration=${fmt(dur)},setpts=PTS-STARTPTS,` +
+        `[${input}:v]trim=start=0:duration=${fmt(dur)},setpts=PTS-STARTPTS+${start}/TB,` +
           `scale=${W}:${H}:force_original_aspect_ratio=decrease,` +
           `pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=rgba${label}`,
       );
       const next = `[bg${overlayCount + 1}]`;
-      const start = fmt(clip.start);
-      const end = fmt(clip.start + dur);
       filters.push(
-        `${bg}${label}overlay=x=0:y=0:eof_action=pass:enable='between(t,${start},${end})'${next}`,
+        `${bg}${label}overlay=x=0:y=0:eof_action=pass:repeatlast=0:enable='between(t,${start},${end})'${next}`,
       );
       bg = next;
       overlayCount += 1;

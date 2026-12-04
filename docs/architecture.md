@@ -118,8 +118,9 @@ src/components/*           素材池 / 播放器 / 时间线 / 属性 / Agent
 `buildExportArgs()` 生成一条 FFmpeg filter graph：
 
 1. `color=black` 作为画布，长度等于工程总时长。
-2. 每个视频片段：`trim` → `setpts` → `scale`（保持比例）→ `pad`（黑边）→ `rgba`。
-3. 按轨道从底到顶 `overlay`，用 `enable='between(t,start,end)'` 控制出现区间。
+2. 每个视频片段：`trim` → `setpts=PTS-STARTPTS+start/TB` → `scale`（保持比例）→ `pad`（黑边）→ `rgba`。
+3. 按轨道从底到顶 `overlay`，用 `enable='between(t,start,end)'`、`eof_action=pass`、`repeatlast=0` 控制出现区间。
+   PTS 位移是 v0.2 修的黑帧缺陷：v0.1 只有片段都从 0 开始时才正确。
 4. 每个含音频片段：`atrim` → `asetpts` → `adelay`（按时间线起点）→ `apad`。
 5. `amix` 混合；没有音频时用 `anullsrc` 补静音。
 6. `libx264` + `aac`，`-t 总时长`，`+faststart`。
@@ -137,14 +138,48 @@ Agent → POST /tool {name,args}
       → HTTP 返回 {ok,result}
 ```
 
-超时 20s；未知工具返回 400。工具清单见 `GET /tools`。
+交互类工具超时 20s；`media.analyze` / `roughcut.plan` / `roughcut.apply` 超时放宽到 30 分钟。未知工具返回 400。工具清单见 `GET /tools`。
 
 LLM 面板不直接操作文件：它只发 tool_calls，由 `executeTool` 落到同一套动作。模型请求在主进程发出，避免渲染层 CSP 与密钥暴露到页面网络栈。
 
-## 6. 下一轮扩展点
+## 6. 第二轮新增：分析层（v0.2）
+
+```text
+python/transcribe.py            faster-whisper 桥：job JSON 进，ASR JSON 出，stdout 发 @@PROGRESS
+python/analyze_scenes.py        PySceneDetect 桥：镜头切点 JSON
+
+electron/core/analysis/
+  python.js                     Python 解析、子进程、@@TAG 协议
+  scenes.js                     PySceneDetect 调用 + FFmpeg silencedetect + 边界吸附
+  roughcut.js                   语义分句 → 非重叠节拍 → 规则评分 → LLM 排序 → RoughCutPlan
+  pipeline.js                   缓存、编排、进度、方案生成
+```
+
+数据流：
+
+```text
+renderer tool (media.analyze / roughcut.apply)
+  → window.api.analyzeMedia
+  → main: analysis:run
+  → analyzeMedia(): ffprobe → ASR(缓存) → scenes → silences
+  → planRoughCut(): candidates → judge(Ollama/OpenAI) → composePlan
+  → 返回 {analysis, plan}
+  → roughcut.apply 在 renderer 用 store 写真实时间线
+```
+
+边界与约束：
+
+1. **模型不产生时间戳**：LLM 只能在候选节拍（由转写和规则生成）里选编号；时间区间来自 ASR，不来自模型。
+2. **规则必须能独立工作**：没有模型、模型超时或返回非法 JSON 时自动回退纯规则方案，不会空转。
+3. **非重叠节拍**：候选按语义边界切分且互不重叠，避免“连续取开头”的假粗剪。
+4. **叙事覆盖**：开头/中段/结尾各至少一段；预算裁剪后若某段缺失，用规则评分最高的节拍替换最弱段。
+5. **缓存键**：`sha1(path|size|mtime|asrModel|sceneThreshold|CACHE_VERSION)`，分析结果存 `userData/analysis/<key>.json`。
+
+## 7. 下一轮扩展点
 
 - **渲染**：在 `electron/core/ffmpeg.js` 旁增加 `renderMlt.js`，保持 `exportProject(project, out, settings, onProgress)` 签名；按能力选择引擎。
 - **时间线交换**：新增 `otio.js` 做 `.aivep ↔ .otio` 映射。
-- **字幕**：Whisper/faster-whisper 产出词级时间戳，新增 `subtitle` 轨道类型与 ASS/SRT 渲染。
+- **字幕**：ASR 词级时间戳已就绪，下一步新增 `subtitle` 轨道类型与 ASS/SRT 渲染。
 - **效果层**：在模型中加入 per-clip transform/opacity/volume，导出滤镜图扩展。
 - **打包**：electron-builder + 固定 FFmpeg 分发策略。
+- **视觉理解**：当前只看台词；接视觉模型后把画面标签并入候选评分。
