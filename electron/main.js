@@ -11,7 +11,12 @@ import { chatCompletion } from './core/llm.js';
 import { loadSettings, publicSettings, saveSettings } from './core/settings.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const isDev = process.argv.includes('--dev');
+const DIST_ROOT = path.resolve(__dirname, '..', 'dist');
+const PROD_INDEX = path.join(DIST_ROOT, 'index.html');
+const DEV_SERVER_URL = process.env.ASTRACUT_DEV_URL || 'http://127.0.0.1:5173/';
+// Packaged builds never fall back to the dev server even if the flag leaks in.
+const isDev =
+  !app.isPackaged && (process.argv.includes('--dev') || process.env.ASTRACUT_DEV === '1');
 
 const AGENT_TOOLS = [
   'project.get',
@@ -383,6 +388,126 @@ function registerIpc() {
   });
 }
 
+function getEntryUrl() {
+  return isDev ? DEV_SERVER_URL : pathToFileURL(PROD_INDEX).href;
+}
+
+// The only pages this window may ever show: the Vite dev server or the built
+// bundle under dist/. Everything else is treated as an off-entry navigation.
+function isInternalUrl(rawUrl) {
+  if (!rawUrl) return false;
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (url.protocol === 'file:') {
+    try {
+      const candidate = path.resolve(fileURLToPath(url)).toLowerCase();
+      return candidate === PROD_INDEX.toLowerCase() || candidate.startsWith(`${DIST_ROOT.toLowerCase()}${path.sep}`);
+    } catch {
+      return false;
+    }
+  }
+  if (isDev && (url.protocol === 'http:' || url.protocol === 'https:')) {
+    return url.origin === new URL(DEV_SERVER_URL).origin;
+  }
+  return false;
+}
+
+function loadEntry() {
+  if (!win || win.isDestroyed()) return;
+  if (isDev) return win.loadURL(DEV_SERVER_URL);
+  return win.loadFile(PROD_INDEX);
+}
+
+function installNavigationGuards(browserWindow) {
+  const wc = browserWindow.webContents;
+  let recovering = false;
+
+  // The renderer is fully local (IPC + aive-media://). Any remote document or
+  // resource request is either a hijack attempt or a mistake, so drop it before
+  // Chromium can commit the page and persist its cookies/service workers.
+  const allowedDevOrigin = isDev ? new URL(DEV_SERVER_URL).origin : null;
+  wc.session.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+    try {
+      if (allowedDevOrigin && new URL(details.url).origin === allowedDevOrigin) {
+        return callback({ cancel: false });
+      }
+    } catch {
+      return callback({ cancel: true });
+    }
+    console.warn('[astra] blocked renderer request:', details.url);
+    return callback({ cancel: true });
+  });
+
+  // Never spawn extra Electron windows; external links belong to the system browser.
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      console.warn('[astra] window.open delegated to system browser:', url);
+      shell.openExternal(url);
+    } else {
+      console.warn('[astra] blocked window.open:', url);
+    }
+    return { action: 'deny' };
+  });
+
+  wc.on('will-navigate', (event, url) => {
+    if (!isInternalUrl(url)) {
+      event.preventDefault();
+      console.warn('[astra] blocked navigation:', url);
+    }
+  });
+
+  wc.on('will-redirect', (event, url) => {
+    if (!isInternalUrl(url)) {
+      event.preventDefault();
+      console.warn('[astra] blocked redirect:', url);
+    }
+  });
+
+  wc.on('will-attach-webview', (event) => {
+    event.preventDefault();
+    console.warn('[astra] blocked webview attach');
+  });
+
+  wc.on('did-start-navigation', (_event, url, isInPlace, isMainFrame) => {
+    if (!isMainFrame || isInPlace || url === 'about:blank' || isInternalUrl(url)) return;
+    // Renderer navigations are cancelled by will-navigate and remote documents
+    // by the webRequest filter; this log catches anything that still slips in.
+    console.warn('[astra] off-entry main-frame navigation started:', url);
+  });
+
+  // CDP Page.navigate and some browser-initiated navigations bypass will-navigate.
+  // If the window still lands elsewhere, pull it straight back to the app entry.
+  wc.on('did-navigate', (_event, url) => {
+    if (isInternalUrl(url)) {
+      console.log('[astra] loaded:', url);
+      return;
+    }
+    console.error('[astra] off-entry page detected, restoring:', url);
+    if (recovering) return;
+    recovering = true;
+    wc.stop();
+    setTimeout(() => {
+      loadEntry();
+      setTimeout(() => {
+        recovering = false;
+      }, 1500);
+    }, 0);
+  });
+
+  wc.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
+    if (!isMainFrame || code === -3) return;
+    console.error('[astra] load failed:', code, description, url);
+  });
+
+  wc.on('render-process-gone', (_event, details) => {
+    console.error('[astra] renderer gone:', details.reason);
+  });
+}
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1500,
@@ -402,29 +527,57 @@ function createWindow() {
   });
 
   win.once('ready-to-show', () => win.show());
+  // Keep the native window title pinned even if a loaded document changes its <title>.
+  win.on('page-title-updated', (event) => {
+    event.preventDefault();
+    win.setTitle('AstraCut');
+  });
   win.on('closed', () => {
     win = null;
   });
 
-  if (isDev) {
-    win.loadURL('http://127.0.0.1:5173');
-    win.webContents.openDevTools({ mode: 'detach' });
-  } else {
-    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
-  }
+  installNavigationGuards(win);
+
+  const entry = getEntryUrl();
+  console.log(`[astra] boot v${app.getVersion()} isDev=${isDev} entry=${entry}`);
+  console.log(`[astra] userData=${app.getPath('userData')}`);
+  loadEntry();
+  if (isDev) win.webContents.openDevTools({ mode: 'detach' });
 }
 
-app.whenReady().then(() => {
-  settings = loadSettings(app.getPath('userData'));
-  mkdirSync(thumbsDir(), { recursive: true });
-  setupProtocol();
-  registerIpc();
-  startAgent();
-  createWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!hasSingleInstanceLock) {
+  // A second copy would fight over the same profile and window; focus the first one instead.
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
   });
-});
+
+  app.whenReady().then(() => {
+    if (!isDev && !existsSync(PROD_INDEX)) {
+      dialog.showErrorBox(
+        'AstraCut',
+        `未找到前端构建产物：\n${PROD_INDEX}\n\n请先运行 npm run build，或使用 npm run dev 启动开发环境。`,
+      );
+      app.quit();
+      return;
+    }
+    settings = loadSettings(app.getPath('userData'));
+    mkdirSync(thumbsDir(), { recursive: true });
+    setupProtocol();
+    registerIpc();
+    startAgent();
+    createWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
+  });
+}
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

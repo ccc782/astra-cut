@@ -56,6 +56,8 @@ npm start
 
 首次启动会在 `%APPDATA%\astra-cut\settings.json` 生成设置与本地 Agent Token。
 
+启动边界：窗口只允许加载 Vite 开发地址或 `dist/index.html`，外链一律交给系统浏览器，渲染层远程请求全部熔断；同一时间只允许一个 AstraCut 实例。相关排障记录见 [docs/boot-incident.md](docs/boot-incident.md)。
+
 测试：
 
 ```powershell
@@ -63,6 +65,7 @@ npm test                 # 工程模型 + Agent HTTP + 粗剪算法单测（8 �
 node tests/e2e.mjs       # 生成素材 → 编辑 → 保存 → FFmpeg 导出 → ffprobe 验证
 node tests/analysis.mjs "<video>" 50   # 独立跑 ASR + 镜头 + 方案（无需 UI）
 node tests/round2-e2e.mjs "<video>" 45 # 真实导入 → AI 粗剪 → 落时间线 → 保存 → 导出
+node tests/boot-check.mjs --port 9333 --shot docs/assets/boot-dev.png --expect "http://127.0.0.1:5173"  # 启动 + 劫持回归
 npm run typecheck
 ```
 

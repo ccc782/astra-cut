@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 const local = JSON.parse(readFileSync(settingsFile, 'utf8'));
 
-const pages = await (await fetch('http://127.0.0.1:9222/json')).json();
+const pages = await (await fetch(`http://127.0.0.1:${process.env.ASTRACUT_CDP_PORT || 9333}/json`)).json();
 const page = pages.find((p) => p.type === 'page' && p.title === 'AstraCut');
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => {

@@ -34,7 +34,7 @@
 
 ## 3. 桌面端实际运行
 
-启动：`electron . --remote-debugging-port=9222`（生产构建 `dist/`）
+启动：`electron . --remote-debugging-port=9333`（生产构建 `dist/`；AstraCut 专用端口，避免与 9222 上的浏览器自动化互相劫持）
 
 CDP 布局测量（1484×921 视口）：
 
@@ -150,7 +150,7 @@ node tests/analysis.mjs "$env:USERPROFILE\Videos\93分钟连麦直播切片 - �
 
 ```powershell
 npm run build
-electron . --remote-debugging-port=9222
+electron . --remote-debugging-port=9333
 node tests/round2-e2e.mjs "<同上视频>" 45
 ```
 

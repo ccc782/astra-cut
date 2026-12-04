@@ -35,9 +35,10 @@ const tool = async (name, args = {}) => {
   return body.result;
 };
 
-const pages = await (await fetch('http://127.0.0.1:9222/json')).json();
+const cdpPort = process.env.ASTRACUT_CDP_PORT || 9333;
+const pages = await (await fetch(`http://127.0.0.1:${cdpPort}/json`)).json();
 const page = pages.find((p) => p.type === 'page' && p.title === 'AstraCut');
-if (!page) throw new Error('AstraCut page not found on :9222');
+if (!page) throw new Error(`AstraCut page not found on :${cdpPort}`);
 const ws = new WebSocket(page.webSocketDebuggerUrl);
 await new Promise((resolve, reject) => {
   ws.onopen = resolve;

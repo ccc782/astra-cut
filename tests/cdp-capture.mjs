@@ -3,7 +3,7 @@
 import { writeFileSync } from 'node:fs';
 
 const out = process.argv[2] || 'test-output/app-cdp.png';
-const pages = await (await fetch('http://127.0.0.1:9222/json')).json();
+const pages = await (await fetch(`http://127.0.0.1:${process.env.ASTRACUT_CDP_PORT || 9333}/json`)).json();
 const page = pages.find((p) => p.type === 'page' && p.title === 'AstraCut') || pages[0];
 if (!page) throw new Error('no CDP page');
 

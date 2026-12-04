@@ -6,7 +6,7 @@
   "description": "AstraCut - AI-native desktop video editing workstation (Electron + React + FFmpeg)",
   "main": "electron/main.js",
   "scripts": {
-    "dev": "concurrently -k -n VITE,ELECTRON -c cyan,magenta \"vite\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "dev": "concurrently -k -n VITE,ELECTRON -c cyan,magenta \"vite\" \"wait-on http://127.0.0.1:5173 && electron . --dev\"",
     "build": "vite build",
     "start": "vite build && electron .",
     "typecheck": "tsc --noEmit",
