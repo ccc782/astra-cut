@@ -14,6 +14,12 @@ contextBridge.exposeInMainWorld('api', {
   exportProject: (payload) => ipcRenderer.invoke('export:run', payload),
 
   llmChat: (payload) => ipcRenderer.invoke('llm:chat', payload),
+  analyzeMedia: (payload) => ipcRenderer.invoke('analysis:run', payload),
+  onAnalysisProgress: (handler) => {
+    const listener = (_event, payload) => handler(payload);
+    ipcRenderer.on('analysis:progress', listener);
+    return () => ipcRenderer.removeListener('analysis:progress', listener);
+  },
   reveal: (target) => ipcRenderer.invoke('shell:reveal', target),
   openExternal: (url) => ipcRenderer.invoke('shell:open-external', url),
   setTitle: (title) => ipcRenderer.send('window:set-title', title),

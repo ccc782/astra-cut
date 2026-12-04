@@ -12,6 +12,29 @@ export const DEFAULT_SETTINGS = {
     apiKey: '',
     model: 'gpt-4o-mini',
   },
+  // Round-2 analysis stack. Deliberately separate from the chat model: ASR and
+  // rough-cut ranking are batch jobs and may point at a local Ollama instance.
+  analysis: {
+    pythonPath: '',
+    asrModel: 'small',
+    language: '',
+    device: 'cpu',
+    computeType: 'int8',
+    sceneThreshold: 32,
+    minSceneSec: 0.6,
+    silenceDb: -32,
+    minSilenceSec: 0.45,
+    minClipSec: 3.2,
+    maxClipSec: 12,
+    maxCandidates: 120,
+    judgeCandidates: 28,
+    judge: {
+      provider: 'ollama',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      apiKey: '',
+      model: 'qwen2.5:3b',
+    },
+  },
   // Reserved integration point for a MAGPIE gateway. When enabled it takes
   // precedence over `llm`; env vars MAGPIE_BASE_URL / MAGPIE_API_KEY /
   // MAGPIE_MODEL also work without writing anything to disk.
@@ -27,6 +50,11 @@ const merge = (base, patch) => ({
   ...base,
   ...patch,
   llm: { ...base.llm, ...(patch?.llm || {}) },
+  analysis: {
+    ...base.analysis,
+    ...(patch?.analysis || {}),
+    judge: { ...base.analysis.judge, ...(patch?.analysis?.judge || {}) },
+  },
   magpie: { ...base.magpie, ...(patch?.magpie || {}) },
 });
 
@@ -67,8 +95,13 @@ export function publicSettings(settings) {
   return {
     ...settings,
     llm: { ...settings.llm, apiKey: masked(settings.llm.apiKey) },
+    analysis: {
+      ...settings.analysis,
+      judge: { ...settings.analysis.judge, apiKey: masked(settings.analysis.judge.apiKey) },
+    },
     magpie: { ...settings.magpie, apiKey: masked(settings.magpie.apiKey) },
     llmKeySet: Boolean(settings.llm.apiKey),
+    analysisJudgeKeySet: Boolean(settings.analysis.judge.apiKey),
     magpieKeySet: Boolean(settings.magpie.apiKey),
   };
 }

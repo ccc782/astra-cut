@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { uid, validateProject } from '../shared/model.js';
 import { createAgentServer } from './core/agentServer.js';
+import { analyzeMedia, planRoughCut } from './core/analysis/pipeline.js';
 import { exportProject, makeThumbnail, probeMedia } from './core/ffmpeg.js';
 import { chatCompletion } from './core/llm.js';
 import { loadSettings, publicSettings, saveSettings } from './core/settings.js';
@@ -27,6 +28,9 @@ const AGENT_TOOLS = [
   'timeline.delete_clip',
   'timeline.list',
   'playhead.set',
+  'media.analyze',
+  'roughcut.plan',
+  'roughcut.apply',
 ];
 
 protocol.registerSchemesAsPrivileged([
@@ -162,10 +166,13 @@ function dispatchAgentTool(name, args) {
       return;
     }
     const id = ++agentSeq;
+    // Analysis jobs are batch work (ASR + model ranking); everything else is
+    // an interactive timeline edit and should fail fast.
+    const longRunning = name === 'media.analyze' || name === 'roughcut.plan' || name === 'roughcut.apply';
     const timer = setTimeout(() => {
       pendingAgentCalls.delete(id);
       reject(new Error(`tool timeout: ${name}`));
-    }, 20_000);
+    }, longRunning ? 30 * 60_000 : 20_000);
     pendingAgentCalls.set(id, { resolve, reject, timer });
     win.webContents.send('agent:request', { id, name, args });
   });
@@ -192,11 +199,34 @@ function mergeSettings(current, patch = {}) {
     ...current,
     ...patch,
     llm: { ...current.llm, ...(patch.llm || {}) },
+    analysis: {
+      ...current.analysis,
+      ...(patch.analysis || {}),
+      judge: { ...current.analysis.judge, ...(patch.analysis?.judge || {}) },
+    },
     magpie: { ...current.magpie, ...(patch.magpie || {}) },
   };
   if (!patch.llm?.apiKey || isMasked(patch.llm.apiKey)) next.llm.apiKey = current.llm.apiKey;
+  if (!patch.analysis?.judge?.apiKey || isMasked(patch.analysis.judge.apiKey)) {
+    next.analysis.judge.apiKey = current.analysis.judge.apiKey;
+  }
   if (!patch.magpie?.apiKey || isMasked(patch.magpie.apiKey)) next.magpie.apiKey = current.magpie.apiKey;
   return next;
+}
+
+function summarizeAnalysis(analysis) {
+  return {
+    key: analysis.key,
+    cached: Boolean(analysis.cached),
+    probe: analysis.probe,
+    engines: analysis.engines,
+    language: analysis.asr?.language || null,
+    segmentCount: analysis.asr?.segmentCount || 0,
+    wordCount: analysis.asr?.wordCount || 0,
+    sceneCount: analysis.scenes?.length || 0,
+    silenceCount: analysis.silences?.length || 0,
+    transcript: analysis.asr?.text || '',
+  };
 }
 
 function registerIpc() {
@@ -309,6 +339,27 @@ function registerIpc() {
   });
 
   ipcMain.handle('llm:chat', async (_e, payload) => chatCompletion(settings, payload));
+
+  ipcMain.handle('analysis:run', async (_e, { mediaPath, targetSeconds, force } = {}) => {
+    if (!mediaPath || !existsSync(mediaPath)) throw new Error(`素材不存在: ${mediaPath}`);
+    const cacheDir = path.join(app.getPath('userData'), 'analysis');
+    const analysis = await analyzeMedia({
+      mediaPath,
+      settings,
+      cacheDir,
+      force: Boolean(force),
+      onProgress: (p) => broadcast('analysis:progress', p),
+    });
+    const plan = await planRoughCut({
+      analysis,
+      settings,
+      mediaPath,
+      mediaName: path.basename(mediaPath),
+      targetSeconds: Number(targetSeconds) || undefined,
+      onProgress: (p) => broadcast('analysis:progress', p),
+    });
+    return { analysis: summarizeAnalysis(analysis), plan };
+  });
 
   ipcMain.handle('shell:reveal', (_e, target) => {
     if (target) shell.showItemInFolder(target);

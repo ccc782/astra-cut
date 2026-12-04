@@ -3,6 +3,12 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import * as M from '../shared/model.js';
 import { createAgentServer } from '../electron/core/agentServer.js';
+import {
+  buildCandidates,
+  buildUnits,
+  composePlan,
+  estimateTarget,
+} from '../electron/core/analysis/roughcut.js';
 
 const asset = (id, duration = 10, hasVideo = true, hasAudio = true) => ({
   id,
@@ -105,4 +111,77 @@ test('agent HTTP endpoint enforces token and dispatches', async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+const synthAsr = (seconds, wordSec = 0.4) => {
+  const words = [];
+  let t = 0;
+  let n = 0;
+  while (t < seconds) {
+    n += 1;
+    const word = n % 11 === 0 ? '重点。' : n % 18 === 0 ? '为什么？' : '内容';
+    words.push({ start: t, end: t + wordSec, word, prob: 0.9 });
+    t += wordSec + (n % 13 === 0 ? 0.8 : 0.05);
+  }
+  return {
+    language: 'zh',
+    segmentCount: 1,
+    wordCount: words.length,
+    text: words.map((w) => w.word).join(''),
+    segments: [{ id: 0, start: 0, end: seconds, text: words.map((w) => w.word).join(''), words }],
+  };
+};
+
+test('transcript becomes sentence units and non-overlapping beats', () => {
+  const asr = synthAsr(90);
+  const units = buildUnits(asr);
+  assert.ok(units.length > 5, 'should split into multiple sentence units');
+  assert.ok(units.every((u) => u.end > u.start));
+  assert.ok(units.every((u, i) => i === 0 || u.start >= units[i - 1].end - 0.001), 'units must not overlap');
+
+  const beats = buildCandidates(units, 90);
+  assert.ok(beats.length >= 5);
+  assert.ok(beats.every((b) => b.duration <= 12.2), 'beats respect max length');
+  for (let i = 1; i < beats.length; i += 1) {
+    assert.ok(beats[i].start >= beats[i - 1].end - 0.01, `beat ${i} overlaps the previous one`);
+  }
+  assert.ok(beats.every((b) => b.ruleScore >= 0 && b.ruleScore <= 1));
+});
+
+test('rule-only plan is chronological, non-overlapping and honest', () => {
+  const duration = 180;
+  const asr = synthAsr(duration);
+  const units = buildUnits(asr);
+  const candidates = buildCandidates(units, duration);
+  const target = estimateTarget(duration, 45);
+  const plan = composePlan({
+    mediaPath: 'C:/media/x.mp4',
+    mediaName: 'x.mp4',
+    mediaDuration: duration,
+    candidates,
+    judged: { picks: null, title: '', summary: '', engine: 'rules' },
+    targetSeconds: target,
+    asrMeta: null,
+    sceneMeta: null,
+    silenceMeta: null,
+  });
+  assert.ok(plan.segments.length >= 3);
+  assert.equal(plan.engine.judge, 'rules');
+  assert.ok(plan.outputDuration > 0);
+  for (let i = 0; i < plan.segments.length; i += 1) {
+    const s = plan.segments[i];
+    assert.ok(s.sourceEnd > s.sourceStart);
+    if (i > 0) {
+      const prev = plan.segments[i - 1];
+      assert.ok(s.sourceStart >= prev.sourceEnd - 0.3, 'segments must not repeat footage');
+      assert.ok(Math.abs(s.timelineStart - (prev.timelineStart + prev.duration)) < 0.02);
+    }
+  }
+  // Rough cut should be in the same ballpark as requested, not the full source.
+  assert.ok(plan.outputDuration <= target * 1.35);
+});
+
+test('target duration defaults scale with the source', () => {
+  assert.equal(estimateTarget(20, 30), 20);
+  assert.ok(estimateTarget(200, undefined) > 15 && estimateTarget(200, undefined) <= 60);
 });
