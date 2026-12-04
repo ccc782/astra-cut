@@ -1,0 +1,384 @@
+import { app, BrowserWindow, dialog, ipcMain, protocol, shell } from 'electron';
+import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { uid, validateProject } from '../shared/model.js';
+import { createAgentServer } from './core/agentServer.js';
+import { exportProject, makeThumbnail, probeMedia } from './core/ffmpeg.js';
+import { chatCompletion } from './core/llm.js';
+import { loadSettings, publicSettings, saveSettings } from './core/settings.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const isDev = process.argv.includes('--dev');
+
+const AGENT_TOOLS = [
+  'project.get',
+  'project.create',
+  'project.open',
+  'project.save',
+  'project.export',
+  'media.import',
+  'timeline.add_clip',
+  'timeline.add_track',
+  'timeline.move_clip',
+  'timeline.trim_clip',
+  'timeline.split_clip',
+  'timeline.delete_clip',
+  'timeline.list',
+  'playhead.set',
+];
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'aive-media',
+    privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true },
+  },
+]);
+
+let win = null;
+let settings = null;
+let agentServer = null;
+let agentRunning = false;
+const pendingAgentCalls = new Map();
+let agentSeq = 0;
+
+const MIME = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.avi': 'video/x-msvideo',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+};
+
+function serveFile(filePath, request) {
+  const stat = statSync(filePath);
+  const type = MIME[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+  const range = request.headers.get('range');
+  if (!range) {
+    return new Response(Readable.toWeb(createReadStream(filePath)), {
+      status: 200,
+      headers: {
+        'content-type': type,
+        'content-length': String(stat.size),
+        'accept-ranges': 'bytes',
+        'cache-control': 'no-store',
+      },
+    });
+  }
+  const match = /bytes=(\d*)-(\d*)/.exec(range);
+  if (!match) return new Response('bad range', { status: 416 });
+  const start = match[1] ? Number(match[1]) : 0;
+  const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+  if (start >= stat.size || start > end) {
+    return new Response('range not satisfiable', {
+      status: 416,
+      headers: { 'content-range': `bytes */${stat.size}` },
+    });
+  }
+  return new Response(Readable.toWeb(createReadStream(filePath, { start, end })), {
+    status: 206,
+    headers: {
+      'content-type': type,
+      'content-length': String(end - start + 1),
+      'content-range': `bytes ${start}-${end}/${stat.size}`,
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+function setupProtocol() {
+  protocol.handle('aive-media', async (request) => {
+    try {
+      const url = new URL(request.url);
+      const filePath = decodeURIComponent(url.pathname.replace(/^\/+/, ''));
+      if (!existsSync(filePath)) return new Response('not found', { status: 404 });
+      return serveFile(filePath, request);
+    } catch (err) {
+      return new Response(`media protocol error: ${err.message}`, { status: 500 });
+    }
+  });
+}
+
+function thumbsDir() {
+  return path.join(app.getPath('userData'), 'thumbnails');
+}
+
+async function probeToAsset(filePath) {
+  const info = await probeMedia(filePath, settings);
+  let thumbnail = null;
+  if (info.hasVideo) {
+    try {
+      thumbnail = await makeThumbnail(filePath, thumbsDir(), settings, Math.min(1, info.duration * 0.15));
+    } catch {
+      thumbnail = null;
+    }
+  }
+  return {
+    id: uid('med'),
+    path: filePath,
+    name: path.basename(filePath),
+    duration: Math.round(info.duration * 1000) / 1000,
+    width: info.width,
+    height: info.height,
+    fps: Math.round(info.fps * 1000) / 1000,
+    hasAudio: info.hasAudio,
+    hasVideo: info.hasVideo,
+    size: info.size,
+    thumbnail,
+  };
+}
+
+async function probeMany(files) {
+  const out = [];
+  const errors = [];
+  for (let i = 0; i < files.length; i += 4) {
+    const slice = files.slice(i, i + 4);
+    const results = await Promise.allSettled(slice.map((f) => probeToAsset(f)));
+    results.forEach((r, idx) => {
+      if (r.status === 'fulfilled') out.push(r.value);
+      else errors.push({ file: slice[idx], error: r.reason?.message || String(r.reason) });
+    });
+  }
+  return { assets: out, errors };
+}
+
+function broadcast(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function dispatchAgentTool(name, args) {
+  return new Promise((resolve, reject) => {
+    if (!win || win.isDestroyed()) {
+      reject(new Error('AstraCut 窗口未就绪'));
+      return;
+    }
+    const id = ++agentSeq;
+    const timer = setTimeout(() => {
+      pendingAgentCalls.delete(id);
+      reject(new Error(`tool timeout: ${name}`));
+    }, 20_000);
+    pendingAgentCalls.set(id, { resolve, reject, timer });
+    win.webContents.send('agent:request', { id, name, args });
+  });
+}
+
+function startAgent() {
+  if (agentServer) return;
+  agentServer = createAgentServer({
+    token: settings.agentToken,
+    dispatch: dispatchAgentTool,
+    toolNames: AGENT_TOOLS,
+  });
+  agentServer.listen(settings.agentPort, '127.0.0.1', () => {
+    agentRunning = true;
+  });
+  agentServer.on('error', () => {
+    agentRunning = false;
+  });
+}
+
+function mergeSettings(current, patch = {}) {
+  const isMasked = (v) => typeof v === 'string' && v.includes('****');
+  const next = {
+    ...current,
+    ...patch,
+    llm: { ...current.llm, ...(patch.llm || {}) },
+    magpie: { ...current.magpie, ...(patch.magpie || {}) },
+  };
+  if (!patch.llm?.apiKey || isMasked(patch.llm.apiKey)) next.llm.apiKey = current.llm.apiKey;
+  if (!patch.magpie?.apiKey || isMasked(patch.magpie.apiKey)) next.magpie.apiKey = current.magpie.apiKey;
+  return next;
+}
+
+function registerIpc() {
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    platform: process.platform,
+    userData: app.getPath('userData'),
+    agent: {
+      running: agentRunning,
+      port: settings.agentPort,
+      token: settings.agentToken,
+      url: `http://127.0.0.1:${settings.agentPort}`,
+      tools: AGENT_TOOLS,
+    },
+  }));
+
+  ipcMain.handle('settings:get', () => publicSettings(settings));
+  ipcMain.handle('settings:save', (_e, patch) => {
+    settings = mergeSettings(settings, patch);
+    saveSettings(app.getPath('userData'), settings);
+    return publicSettings(settings);
+  });
+
+  ipcMain.handle('project:open', async () => {
+    const result = await dialog.showOpenDialog(win, {
+      title: '打开 AstraCut 工程',
+      filters: [{ name: 'AstraCut 工程', extensions: ['aivep'] }],
+      properties: ['openFile'],
+    });
+    if (result.canceled || !result.filePaths[0]) return null;
+    const file = result.filePaths[0];
+    const project = validateProject(JSON.parse(readFileSync(file, 'utf8')));
+    return { path: file, project };
+  });
+
+  ipcMain.handle('project:open-path', async (_e, filePath) => {
+    if (!filePath || !existsSync(filePath)) throw new Error(`工程文件不存在: ${filePath}`);
+    const project = validateProject(JSON.parse(readFileSync(filePath, 'utf8')));
+    return { path: filePath, project };
+  });
+
+  ipcMain.handle('project:save', async (_e, { project, path: filePath, fromAgent } = {}) => {
+    validateProject(project);
+    let target = filePath;
+    if (!target) {
+      if (fromAgent) {
+        const safe = String(project.name || 'project').replace(/[\\/:*?"<>|]/g, '_');
+        const dir = path.join(app.getPath('documents'), 'AstraCut');
+        mkdirSync(dir, { recursive: true });
+        target = path.join(dir, `${safe}.aivep`);
+      } else {
+        const result = await dialog.showSaveDialog(win, {
+          title: '保存 AstraCut 工程',
+          defaultPath: `${project.name || 'project'}.aivep`,
+          filters: [{ name: 'AstraCut 工程', extensions: ['aivep'] }],
+        });
+        if (result.canceled || !result.filePath) return null;
+        target = result.filePath;
+      }
+    }
+    mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.tmp`;
+    writeFileSync(tmp, JSON.stringify(project, null, 2), 'utf8');
+    renameSync(tmp, target);
+    return target;
+  });
+
+  ipcMain.handle('media:import-dialog', async () => {
+    const result = await dialog.showOpenDialog(win, {
+      title: '导入视频素材',
+      filters: [
+        {
+          name: '视频',
+          extensions: ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', 'wmv', 'flv', 'ts', 'mts', 'm2ts'],
+        },
+      ],
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (result.canceled) return { assets: [], errors: [] };
+    return probeMany(result.filePaths);
+  });
+
+  ipcMain.handle('media:import-paths', async (_e, paths) => {
+    const files = (Array.isArray(paths) ? paths : [paths]).filter((p) => typeof p === 'string');
+    return probeMany(files);
+  });
+
+  ipcMain.handle('export:run', async (_e, { project, path: filePath, fromAgent } = {}) => {
+    validateProject(project);
+    let target = filePath;
+    if (!target) {
+      if (fromAgent) {
+        const dir = path.join(app.getPath('videos'), 'AstraCut');
+        mkdirSync(dir, { recursive: true });
+        target = path.join(dir, `${project.name || 'export'}.mp4`);
+      } else {
+        const result = await dialog.showSaveDialog(win, {
+          title: '导出视频',
+          defaultPath: `${project.name || 'export'}.mp4`,
+          filters: [{ name: 'MP4 视频', extensions: ['mp4'] }],
+        });
+        if (result.canceled || !result.filePath) return null;
+        target = result.filePath;
+      }
+    }
+    const result = await exportProject(project, target, settings, (progress) => {
+      broadcast('export:progress', progress);
+    });
+    return { path: result.outPath, total: result.total, clips: result.plan.clipCount };
+  });
+
+  ipcMain.handle('llm:chat', async (_e, payload) => chatCompletion(settings, payload));
+
+  ipcMain.handle('shell:reveal', (_e, target) => {
+    if (target) shell.showItemInFolder(target);
+  });
+  ipcMain.handle('shell:open-external', (_e, url) => {
+    if (typeof url === 'string' && /^https?:\/\//.test(url)) return shell.openExternal(url);
+    return null;
+  });
+
+  ipcMain.on('agent:response', (_e, { id, result, error }) => {
+    const pending = pendingAgentCalls.get(id);
+    if (!pending) return;
+    pendingAgentCalls.delete(id);
+    clearTimeout(pending.timer);
+    if (error) pending.reject(new Error(error));
+    else pending.resolve(result);
+  });
+
+  ipcMain.on('window:set-title', (_e, title) => {
+    if (win && !win.isDestroyed()) win.setTitle(title || 'AstraCut');
+  });
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1500,
+    height: 960,
+    minWidth: 1180,
+    minHeight: 720,
+    backgroundColor: '#0c0e13',
+    title: 'AstraCut',
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  win.once('ready-to-show', () => win.show());
+  win.on('closed', () => {
+    win = null;
+  });
+
+  if (isDev) {
+    win.loadURL('http://127.0.0.1:5173');
+    win.webContents.openDevTools({ mode: 'detach' });
+  } else {
+    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+  }
+}
+
+app.whenReady().then(() => {
+  settings = loadSettings(app.getPath('userData'));
+  mkdirSync(thumbsDir(), { recursive: true });
+  setupProtocol();
+  registerIpc();
+  startAgent();
+  createWindow();
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  agentServer?.close();
+});
