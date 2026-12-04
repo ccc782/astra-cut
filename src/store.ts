@@ -1,6 +1,14 @@
 import { create } from 'zustand';
 import * as M from '../shared/model.js';
-import type { Clip, MediaAsset, Project, Track } from './types';
+import type {
+  AnalysisProgress,
+  AnalysisResult,
+  Clip,
+  MediaAsset,
+  Project,
+  RoughCutPlan,
+  Track,
+} from './types';
 import { api } from './api';
 
 export type ToastKind = 'info' | 'success' | 'error';
@@ -23,7 +31,11 @@ interface State {
   exporting: { percent: number } | null;
   toast: Toast | null;
   settingsOpen: boolean;
-  agentTab: 'inspector' | 'agent';
+  agentTab: 'inspector' | 'agent' | 'roughcut';
+  analysisRunning: boolean;
+  analysisProgress: AnalysisProgress | null;
+  analysisResult: AnalysisResult | null;
+  roughcutPlan: RoughCutPlan | null;
 
   newProject(name?: string): void;
   renameProject(name: string): void;
@@ -53,7 +65,11 @@ interface State {
   showToast(text: string, kind?: ToastKind): void;
   clearToast(): void;
   setSettingsOpen(open: boolean): void;
-  setAgentTab(tab: 'inspector' | 'agent'): void;
+  setAgentTab(tab: 'inspector' | 'agent' | 'roughcut'): void;
+  setAnalysisProgress(progress: AnalysisProgress | null): void;
+  runAnalysis(mediaPath: string, targetSeconds?: number, force?: boolean): Promise<AnalysisResult>;
+  applyRoughCut(plan?: RoughCutPlan | null, options?: { clear?: boolean }): Promise<number>;
+  clearRoughCut(): void;
 }
 
 let toastSeq = 0;
@@ -95,6 +111,10 @@ export const useStore = create<State>((set, get) => {
     toast: null,
     settingsOpen: false,
     agentTab: 'inspector',
+    analysisRunning: false,
+    analysisProgress: null,
+    analysisResult: null,
+    roughcutPlan: null,
 
     newProject(name = '未命名项目') {
       set({
@@ -123,6 +143,9 @@ export const useStore = create<State>((set, get) => {
         playhead: 0,
         playing: false,
         exporting: null,
+        analysisResult: null,
+        roughcutPlan: null,
+        analysisProgress: null,
       });
       api.setTitle(`AstraCut - ${project.name}`);
     },
@@ -344,6 +367,83 @@ export const useStore = create<State>((set, get) => {
 
     setAgentTab(tab) {
       set({ agentTab: tab });
+    },
+
+    setAnalysisProgress(progress) {
+      set({ analysisProgress: progress });
+    },
+
+    async runAnalysis(mediaPath, targetSeconds, force = false) {
+      if (get().analysisRunning) throw new Error('已有分析任务在进行中');
+      set({
+        analysisRunning: true,
+        analysisProgress: { phase: 'start', percent: 0, message: '准备分析素材' },
+      });
+      try {
+        const result = await api.analyzeMedia({ mediaPath, targetSeconds, force });
+        set({
+          analysisRunning: false,
+          analysisResult: result,
+          roughcutPlan: result.plan,
+          analysisProgress: { phase: 'done', percent: 100, message: '粗剪方案已生成' },
+        });
+        get().showToast(
+          `粗剪方案：${result.plan.segments.length} 段 / ${result.plan.outputDuration}s（${result.plan.engine?.judge as string}）`,
+          'success',
+        );
+        return result;
+      } catch (err) {
+        set({ analysisRunning: false, analysisProgress: null });
+        throw err;
+      }
+    },
+
+    async applyRoughCut(plan = null, options = {}) {
+      const target = plan || get().roughcutPlan;
+      if (!target?.segments?.length) throw new Error('没有可应用的粗剪方案');
+      const state = get();
+      let media = state.project.media.find((m) => m.path === target.mediaPath) || null;
+      if (!media) {
+        const imported = await state.importPaths([target.mediaPath]);
+        media = imported[0];
+      }
+      if (!media) throw new Error('无法导入方案对应的素材');
+
+      const track = state.project.tracks.find((t) => t.kind === 'video');
+      if (!track) throw new Error('没有可用的视频轨');
+
+      let project = get().project;
+      const liveTrack = project.tracks.find((t) => t.id === track.id);
+      if (options.clear !== false && liveTrack) {
+        for (const clip of [...liveTrack.clips]) {
+          project = M.deleteClip(project, clip.id);
+        }
+      }
+
+      let cursor = 0;
+      let firstClipId: string | null = null;
+      for (const seg of target.segments) {
+        const mediaDuration = M.findMedia(project, media.id)?.duration || media.duration;
+        const inSec = Math.max(0, Math.min(seg.sourceStart, mediaDuration - 0.05));
+        const outSec = Math.max(inSec + 0.05, Math.min(seg.sourceEnd, mediaDuration));
+        const { project: next, clip } = M.addClip(project, {
+          mediaId: media.id,
+          trackId: track.id,
+          start: cursor,
+          inSec,
+          outSec,
+        });
+        project = next;
+        if (!firstClipId) firstClipId = clip.id;
+        cursor = Math.round((cursor + (outSec - inSec)) * 100) / 100;
+      }
+      put(project, { selectedClipId: firstClipId, playhead: 0, seekEpoch: get().seekEpoch + 1 });
+      get().showToast(`已应用到时间线：${target.segments.length} 段 / ${cursor}s`, 'success');
+      return target.segments.length;
+    },
+
+    clearRoughCut() {
+      set({ analysisResult: null, roughcutPlan: null, analysisProgress: null });
     },
   };
 });

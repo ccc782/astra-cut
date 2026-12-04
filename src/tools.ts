@@ -157,6 +157,46 @@ export const TOOL_DEFS = [
       parameters: schema({ time: { type: 'number' } }, ['time']),
     },
   },
+  {
+    type: 'function',
+    function: {
+      name: 'media.analyze',
+      description:
+        '对素材跑真实 AI 分析：语音转写（faster-whisper）+ 镜头切点（PySceneDetect）+ 停顿检测，并生成粗剪方案',
+      parameters: schema({
+        mediaId: { type: 'string', description: '素材 id；不填则用 mediaPath 或当前唯一素材' },
+        mediaPath: { type: 'string', description: '素材绝对路径' },
+        targetSeconds: { type: 'number', description: '目标成片时长（秒），默认按素材长度估算' },
+        force: { type: 'boolean', description: '忽略分析缓存重新跑' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'roughcut.plan',
+      description: '只生成粗剪方案，不改动时间线；返回选中片段、时间戳、评分和理由',
+      parameters: schema({
+        mediaId: { type: 'string' },
+        mediaPath: { type: 'string' },
+        targetSeconds: { type: 'number' },
+        force: { type: 'boolean' },
+      }),
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'roughcut.apply',
+      description: '把粗剪方案真正落到时间线：清空目标视频轨后按方案顺序添加并裁切片段',
+      parameters: schema({
+        mediaId: { type: 'string' },
+        mediaPath: { type: 'string' },
+        targetSeconds: { type: 'number' },
+        clear: { type: 'boolean', description: '是否先清空目标视频轨，默认 true' },
+      }),
+    },
+  },
 ];
 
 const clipView = (project: M.Project, clip: M.Clip) => {
@@ -172,6 +212,43 @@ const clipView = (project: M.Project, clip: M.Clip) => {
     end: M.clipEnd(clip),
   };
 };
+
+const resolveMediaPath = (args: any) => {
+  const state = useStore.getState();
+  if (args.mediaId) {
+    const media = M.findMedia(state.project, args.mediaId);
+    if (!media) throw new Error(`素材不存在: ${args.mediaId}`);
+    return media.path;
+  }
+  if (args.mediaPath) return String(args.mediaPath);
+  if (state.project.media.length === 1) return state.project.media[0].path;
+  throw new Error('请提供 mediaId 或 mediaPath');
+};
+
+const planSummary = (plan: any) => ({
+  id: plan.id,
+  title: plan.title,
+  summary: plan.summary,
+  mediaName: plan.mediaName,
+  mediaDuration: plan.mediaDuration,
+  targetSeconds: plan.targetSeconds,
+  outputDuration: plan.outputDuration,
+  mode: plan.mode,
+  cached: Boolean(plan.cached),
+  judge: plan.engine?.judge,
+  judgeError: plan.judgeError,
+  stats: plan.stats,
+  segments: plan.segments.map((s: any) => ({
+    index: s.index,
+    sourceStart: s.sourceStart,
+    sourceEnd: s.sourceEnd,
+    duration: s.duration,
+    timelineStart: s.timelineStart,
+    score: s.score,
+    reason: s.reason,
+    text: s.text.slice(0, 120),
+  })),
+});
 
 export function timelineSnapshot() {
   const { project, projectPath, playhead, selectedClipId } = useStore.getState();
@@ -302,6 +379,39 @@ export async function executeTool(name: string, args: any = {}): Promise<unknown
     case 'playhead.set': {
       useStore.getState().seek(Number(args.time) || 0);
       return { playhead: useStore.getState().playhead };
+    }
+    case 'media.analyze': {
+      const mediaPath = resolveMediaPath(args);
+      const result = await useStore.getState().runAnalysis(
+        mediaPath,
+        args.targetSeconds ? Number(args.targetSeconds) : undefined,
+        Boolean(args.force),
+      );
+      return { analysis: result.analysis, plan: planSummary(result.plan) };
+    }
+    case 'roughcut.plan': {
+      const mediaPath = resolveMediaPath(args);
+      const result = await useStore.getState().runAnalysis(
+        mediaPath,
+        args.targetSeconds ? Number(args.targetSeconds) : undefined,
+        Boolean(args.force),
+      );
+      return planSummary(result.plan);
+    }
+    case 'roughcut.apply': {
+      const mediaPath = resolveMediaPath(args);
+      const state = useStore.getState();
+      let plan = state.roughcutPlan;
+      if (!plan || plan.mediaPath !== mediaPath || args.targetSeconds) {
+        const result = await state.runAnalysis(
+          mediaPath,
+          args.targetSeconds ? Number(args.targetSeconds) : undefined,
+          Boolean(args.force),
+        );
+        plan = result.plan;
+      }
+      const count = await useStore.getState().applyRoughCut(plan, { clear: args.clear !== false });
+      return { applied: count, timeline: timelineSnapshot() };
     }
     default:
       throw new Error(`unknown tool: ${name}`);

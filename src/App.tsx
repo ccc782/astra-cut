@@ -4,6 +4,7 @@ import { AgentPanel } from './components/AgentPanel';
 import { Inspector } from './components/Inspector';
 import { MediaPool } from './components/MediaPool';
 import { Player } from './components/Player';
+import { RoughCutPanel } from './components/RoughCutPanel';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Timeline } from './components/Timeline';
 import { TopBar } from './components/TopBar';
@@ -31,6 +32,13 @@ export default function App() {
   useEffect(() => {
     const off = api.onExportProgress((progress) => {
       useStore.getState().setExporting({ percent: progress.percent });
+    });
+    return off;
+  }, []);
+
+  useEffect(() => {
+    const off = api.onAnalysisProgress((progress) => {
+      useStore.getState().setAnalysisProgress(progress);
     });
     return off;
   }, []);
@@ -83,8 +91,16 @@ export default function App() {
             >
               ✦ AI 剪辑
             </button>
+            <button
+              className={agentTab === 'roughcut' ? 'active' : ''}
+              onClick={() => setAgentTab('roughcut')}
+            >
+              ✂ 粗剪
+            </button>
           </div>
-          {agentTab === 'agent' ? <AgentPanel /> : <Inspector />}
+          {agentTab === 'agent' && <AgentPanel />}
+          {agentTab === 'roughcut' && <RoughCutPanel />}
+          {agentTab === 'inspector' && <Inspector />}
         </aside>
       </main>
       <Timeline />

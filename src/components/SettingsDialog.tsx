@@ -28,6 +28,7 @@ export function SettingsDialog() {
         ffmpegPath: settings.ffmpegPath,
         ffprobePath: settings.ffprobePath,
         llm: settings.llm,
+        analysis: settings.analysis,
         magpie: settings.magpie,
       });
       setSettings(next);
@@ -74,6 +75,58 @@ export function SettingsDialog() {
                 value={settings.llm.model}
                 onChange={(e) => update((d) => { d.llm.model = e.target.value; })}
                 placeholder="gpt-4o-mini"
+              />
+            </label>
+          </section>
+
+          <section>
+            <h3>AI 分析与粗剪</h3>
+            <p className="hint">
+              转写走后端 faster-whisper；片段取舍走 OpenAI 兼容接口。本地 Ollama 可填
+              http://127.0.0.1:11434/v1，Key 留空。选“关闭”则只用规则评分。
+            </p>
+            <label className="field">
+              <span>语音转写模型</span>
+              <input
+                value={settings.analysis.asrModel}
+                onChange={(e) => update((d) => { d.analysis.asrModel = e.target.value; })}
+                placeholder="small / medium / large-v3"
+              />
+            </label>
+            <label className="field">
+              <span>片段评分方式</span>
+              <select
+                value={settings.analysis.judge.provider}
+                onChange={(e) => update((d) => { d.analysis.judge.provider = e.target.value; })}
+              >
+                <option value="ollama">本地 Ollama / 兼容接口</option>
+                <option value="openai">云端 OpenAI 兼容接口</option>
+                <option value="off">关闭（仅规则评分）</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>评分 Base URL</span>
+              <input
+                value={settings.analysis.judge.baseUrl}
+                onChange={(e) => update((d) => { d.analysis.judge.baseUrl = e.target.value; })}
+                placeholder="http://127.0.0.1:11434/v1"
+              />
+            </label>
+            <label className="field">
+              <span>评分 API Key</span>
+              <input
+                type="password"
+                value={settings.analysis.judge.apiKey.includes('****') ? '' : settings.analysis.judge.apiKey}
+                onChange={(e) => update((d) => { d.analysis.judge.apiKey = e.target.value; })}
+                placeholder={settings.analysisJudgeKeySet ? '已保存，留空保持不变' : '本地模型留空'}
+              />
+            </label>
+            <label className="field">
+              <span>评分模型</span>
+              <input
+                value={settings.analysis.judge.model}
+                onChange={(e) => update((d) => { d.analysis.judge.model = e.target.value; })}
+                placeholder="qwen2.5:3b"
               />
             </label>
           </section>
