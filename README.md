@@ -30,7 +30,7 @@ AI 原生桌面视频剪辑工作站。v0.1 打通了“真实素材 → 多轨�
 | 候选片段 | ✅ 语义分句 + 非重叠节拍（18 个 / 3m39s） | `electron/core/analysis/roughcut.js` |
 | 内容价值判断 | ✅ 规则评分 + LLM 排序（Ollama `qwen2.5:3b`，可换云端） | 同上 |
 | 结构化剪辑方案 | ✅ `RoughCutPlan`：源区间、理由、评分、总时长 | `electron/core/analysis/pipeline.js` |
-| 方案落到真实时间线 | ✅ Agent 工具 `roughcut.apply`，一次落 6 段 / 52.44s | `src/tools.ts`、`src/store.ts` |
+| 方案落到真实时间线 | ✅ Agent 工具 `roughcut.apply`，一次落 6 段 / 48s（目标 45s） | `src/tools.ts`、`src/store.ts` |
 | 多段顺序导出 | ✅ 修复 v0.1 黑帧问题（PTS 位移） | `electron/core/ffmpeg.js` |
 
 ![AI 粗剪面板](docs/assets/round2-roughcut.png)

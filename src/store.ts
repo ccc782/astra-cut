@@ -437,7 +437,13 @@ export const useStore = create<State>((set, get) => {
         if (!firstClipId) firstClipId = clip.id;
         cursor = Math.round((cursor + (outSec - inSec)) * 100) / 100;
       }
-      put(project, { selectedClipId: firstClipId, playhead: 0, seekEpoch: get().seekEpoch + 1 });
+      // Land slightly inside the first clip so the preview shows a real frame
+      // instead of a black fade-in at exactly 0.
+      put(project, {
+        selectedClipId: firstClipId,
+        playhead: Math.min(0.15, Math.max(0, cursor - 0.01)),
+        seekEpoch: get().seekEpoch + 1,
+      });
       get().showToast(`已应用到时间线：${target.segments.length} 段 / ${cursor}s`, 'success');
       return target.segments.length;
     },
