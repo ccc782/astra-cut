@@ -37,6 +37,13 @@ AI 原生桌面视频剪辑工作站。v0.1 打通了“真实素材 → 多轨�
 
 研究与选型证据见 [docs/research-round2.md](docs/research-round2.md)；本轮实测数据见 [docs/test-report.md](docs/test-report.md)。
 
+每轮开发结束的完整交付报告：
+
+- [Round 1（v0.1 底座）](docs/round-1-report.md)
+- [Round 2（v0.2 AI 粗剪）](docs/round-2-report.md)
+- [Round 3（v0.3 启动加固）](docs/round-3-report.md)
+- 模板：[docs/round-report-template.md](docs/round-report-template.md)
+
 ## 快速启动
 
 环境要求：
@@ -155,3 +162,5 @@ curl -s http://127.0.0.1:39217/tool \
 - 真实云端模型尚未用实际 Key 验证；工具循环已用本地 mock 的 OpenAI 兼容服务跑通。
 
 更完整的测试记录见 [docs/test-report.md](docs/test-report.md)。
+
+交付报告规则：每轮开发结束必须按 `docs/round-report-template.md` 生成 `docs/round-N-report.md`；未执行的测试写“未执行”，未采集的指标写“未采集”，不得把计划或模拟写成真实结果。
